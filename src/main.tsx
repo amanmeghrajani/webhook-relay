@@ -1,0 +1,396 @@
+import { useState, useEffect, useRef } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  Braces,
+  Layers,
+  Server,
+  Send,
+  CopyPlus,
+  RotateCw,
+  Check,
+  OctagonX,
+  ShieldCheck,
+  Activity,
+  ArrowUpRight,
+  ChevronRight,
+  Loader,
+  History,
+  Code2,
+  WifiOff,
+} from 'lucide-react'
+import { type Snapshot, type Mode, type Job, type State, states, maxAttempts } from './model'
+import '@fontsource-variable/space-grotesk'
+import '@fontsource/ibm-plex-mono/latin-400.css'
+import './style.css'
+
+const time = (t: number) => new Date(t).toLocaleTimeString('en-GB', { hour12: false })
+const running = (j: Job) => ['active', 'retry', 'pending'].includes(j.state)
+const options: Record<Mode, string> = {
+  online: 'Online',
+  offline: 'Network outage',
+  lose_ack: 'Lost reply',
+}
+function Chip({ state }: { state: State }) {
+  const Icon = state === 'sent' ? Check : state === 'dead' ? OctagonX : Loader
+  return (
+    <span className={'chip ' + state}>
+      <Icon size={14} />
+      {states[state]}
+    </span>
+  )
+}
+function Cable({ broken = false }) {
+  return (
+    <svg
+      className={broken ? 'cable cut' : 'cable'}
+      viewBox="0 0 180 60"
+      aria-hidden="true"
+      preserveAspectRatio="none"
+    >
+      {[8, 21, 39, 52].map((y, i) => (
+        <path
+          key={y}
+          d={`M0 30 C50 30 43 ${y} 85 ${y} S126 30 180 30`}
+          stroke="currentColor"
+          strokeWidth="1.2"
+          opacity={0.2 + i * 0.12}
+          fill="none"
+        />
+      ))}
+      <path
+        d="M0 30H180"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeDasharray={broken ? '4 8' : '2 2'}
+      />
+      <rect x="80" y="26" width="12" height="8" rx="2" fill="currentColor" />
+    </svg>
+  )
+}
+function Inspector({
+  job,
+  now,
+  act,
+  busy,
+}: {
+  job: Job
+  now: number
+  act: (url: string, data?: object) => void
+  busy: boolean
+}) {
+  const [tab, setTab] = useState('Attempts')
+  return (
+    <aside className="panel inspector" aria-label="Event inspector">
+      <div className="intro">
+        <div className="between">
+          <h2>{job.topic}</h2>
+          <Chip state={job.state} />
+        </div>
+        <code>{job.id}</code>
+      </div>
+      <div className="metrics">
+        <span>
+          <strong>{job.attempts.length}</strong>Attempts
+        </span>
+        <span>
+          <strong>{job.duplicates}</strong>Duplicates
+        </span>
+        <span title="Unique effects committed by the receiver">
+          <strong>{job.effects}</strong>Writes
+        </span>
+      </div>
+      <div className="actions">
+        <button onClick={() => act('jobs/' + job.id + '/duplicate')} disabled={busy}>
+          <CopyPlus />
+          Send duplicate
+        </button>
+        {job.state === 'dead' && (
+          <button
+            className="orange"
+            onClick={() => act('jobs/' + job.id + '/replay', { run: job.run })}
+            disabled={busy}
+          >
+            <RotateCw />
+            Replay
+          </button>
+        )}
+      </div>
+      <div className="tabs" aria-label="Event detail" role="group">
+        <button aria-pressed={tab === 'Attempts'} onClick={() => setTab('Attempts')}>
+          <History />
+          Attempts
+        </button>
+        <button aria-pressed={tab === 'Payload'} onClick={() => setTab('Payload')}>
+          <Code2 />
+          Payload
+        </button>
+      </div>
+      {tab === 'Payload' ? (
+        <div className="payload">
+          <p>
+            <ShieldCheck />
+            Verified · HMAC-SHA256
+          </p>
+          <pre>{JSON.stringify(JSON.parse(job.body), null, 2)}</pre>
+        </div>
+      ) : (
+        <>
+          <div className="outcome" role="status">
+            {job.state === 'dead'
+              ? 'Retry limit reached. Restore the receiver and replay.'
+              : job.state === 'retry'
+                ? 'Next attempt in ' + Math.max(0, Math.ceil((job.due - now) / 1000)) + 's'
+                : job.state === 'sent'
+                  ? 'Acknowledged by the receiver.'
+                  : 'Waiting for the receiver…'}
+          </div>
+          <ol>
+            {job.attempts.map((a, i) => (
+              <li key={a.run + '-' + a.step}>
+                {(i === 0 || job.attempts[i - 1].run !== a.run) && (
+                  <h3>{a.run === 1 ? 'Original delivery' : 'Replay ' + (a.run - 1)}</h3>
+                )}
+                <div className="attempt">
+                  <span
+                    className={
+                      'node ' + (a.outcome.startsWith('20') ? 'ok' : a.finished ? 'bad' : '')
+                    }
+                  >
+                    {a.step}
+                  </span>
+                  <div>
+                    {a.outcome}
+                    <small>
+                      {a.wait
+                        ? 'Backoff · ' + a.wait / 1000 + 's'
+                        : a.step === maxAttempts && a.finished && !a.outcome.startsWith('20')
+                          ? 'Moved to dead letter'
+                          : 'Attempt ' + a.step + ' / ' + maxAttempts}
+                    </small>
+                  </div>
+                  <time>{time(a.started)}</time>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+    </aside>
+  )
+}
+
+function App() {
+  const [snapshot, update] = useState<Snapshot>({ now: 0, jobs: [], mode: 'online' })
+  const [selected, select] = useState(''),
+    [filter, setFilter] = useState('All'),
+    [type, setType] = useState('invoice.paid')
+  const [busy, setBusy] = useState(false),
+    [offline, lost] = useState(false),
+    [error, report] = useState('')
+  const generation = useRef(0)
+  const refresh = async () => {
+    const current = ++generation.current
+    try {
+      const response = await fetch('/api/state', { signal: AbortSignal.timeout(3000) })
+      if (!response.ok) throw Error()
+      const next = await response.json()
+      if (current === generation.current) {
+        update(next)
+        lost(false)
+      }
+    } catch {
+      if (current === generation.current) lost(true)
+    }
+  }
+  useEffect(() => {
+    let active = true,
+      timer: number
+    async function poll() {
+      await refresh()
+      if (active) timer = window.setTimeout(poll, 500)
+    }
+    poll()
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [])
+  const act = async (url: string, data: object = {}) => {
+    setBusy(true)
+    report('')
+    try {
+      const response = await fetch('/api/' + url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(data),
+        signal: AbortSignal.timeout(4000),
+      })
+      if (!response.ok) throw Error('The delivery changed. Check its latest status.')
+      if (url === 'send') {
+        select((await response.json()).id)
+        setFilter('All')
+      }
+      if (url.endsWith('/replay')) setFilter('All')
+      await refresh()
+    } catch (e) {
+      report((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const { jobs, mode, now } = snapshot
+  const groups: Record<string, Job[]> = {
+    All: jobs,
+    'In flight': jobs.filter(running),
+    'Dead letter': jobs.filter((j) => j.state === 'dead'),
+    Delivered: jobs.filter((j) => j.state === 'sent'),
+  }
+  const list = groups[filter]
+  const job = list.find((j) => j.id === selected) ?? list[0]
+  const blocked = busy || offline
+  return (
+    <>
+      <header>
+        <div className="wrap between">
+          <div className="brand">
+            <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <path d="M2 9H10L22 23H30M2 23H10L22 9H30" stroke="#ff824a" strokeWidth="5" />
+              <path d="M24 3L30 9L24 15" stroke="#ff824a" strokeWidth="3" />
+            </svg>
+            Switchyard <span>Webhook relay</span>
+          </div>
+          <div className="live" role="status">
+            {offline ? (
+              <>
+                <WifiOff />
+                API disconnected
+              </>
+            ) : (
+              <>
+                <i />
+                Local sandbox
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+      <main className="wrap">
+        <div className="toolbar between">
+          <h1>Delivery log</h1>
+          <div className="sender">
+            <select value={type} aria-label="Event type" onChange={(e) => setType(e.target.value)}>
+              {['invoice.paid', 'account.created', 'invoice.voided'].map((t) => (
+                <option key={t}>{t}</option>
+              ))}
+            </select>
+            <button className="orange" disabled={blocked} onClick={() => act('send', { type })}>
+              <Send />
+              Send event
+            </button>
+          </div>
+        </div>
+        <div className="network panel">
+          <div className="point">
+            <span className="icon">
+              <Braces />
+            </span>
+            <div>
+              <small>Source</small>Billing API
+            </div>
+          </div>
+          <Cable />
+          <div className="point">
+            <span className="icon">
+              <Layers />
+            </span>
+            <div>
+              <small>Durable queue</small>
+              {groups['In flight'].length} in flight
+            </div>
+          </div>
+          <Cable broken={mode !== 'online'} />
+          <div className={'point end ' + (mode !== 'online' ? 'broken' : '')}>
+            <span className="icon">
+              <Server />
+            </span>
+            <label>
+              <small>Receiver</small>
+              <select
+                value={mode}
+                disabled={blocked}
+                onChange={(e) => act('mode', { mode: e.target.value })}
+              >
+                {Object.entries(options).map(([key, name]) => (
+                  <option key={key} value={key}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+        {mode !== 'online' && (
+          <p className="notice">
+            <WifiOff />
+            {mode === 'offline'
+              ? 'The receiver drops connections before writing.'
+              : 'The receiver commits once, then drops each reply.'}
+          </p>
+        )}
+        {error && <p role="alert">{error}</p>}
+        <div className="layout">
+          <section className="panel log" aria-label="Deliveries">
+            <div role="group" className="tabs" aria-label="Delivery filters">
+              {Object.entries(groups).map(([f, items]) => (
+                <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                  {f}
+                  <b>{items.length}</b>
+                </button>
+              ))}
+            </div>
+            <div className="row columns" aria-hidden="true">
+              <span>Event</span>
+              <span>Status</span>
+              <span>Tries</span>
+              <span>Received</span>
+            </div>
+            <div className="events">
+              {list.map((j) => (
+                <button
+                  className="entry row"
+                  key={j.id}
+                  aria-pressed={job.id === j.id}
+                  onClick={() => select(j.id)}
+                >
+                  <span className="event-name">
+                    <ArrowUpRight />
+                    {j.topic}
+                    <code>{j.id}</code>
+                  </span>
+                  <Chip state={j.state} />
+                  <span>{j.attempts.length}</span>
+                  <time>{time(j.received)}</time>
+                  <ChevronRight />
+                </button>
+              ))}
+              {!list.length && (
+                <div className="blank">
+                  <Activity />
+                  No events in this view.
+                </div>
+              )}
+            </div>
+          </section>
+          {job ? (
+            <Inspector key={job.id} job={job} now={now} act={act} busy={blocked} />
+          ) : (
+            <div className="panel blank">Select another filter to inspect a delivery.</div>
+          )}
+        </div>
+        <footer>Local HTTP receiver · Signed requests · Synthetic billing events</footer>
+      </main>
+    </>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)
