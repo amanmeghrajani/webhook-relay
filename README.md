@@ -1,0 +1,47 @@
+# Webhook Relay · Switchyard
+
+A sender can lose the HTTP response after the receiver has already committed. Switchyard makes this visible with a TypeScript queue, an intentionally unreliable local receiver and a React delivery inspector.
+
+[Watch both outages](docs/outage.mp4) · [No connection](docs/outage.png) · [Successful replay](docs/replay.png) · [Phone view](docs/mobile.png)
+
+![A dead-letter event with one receiver write despite four lost replies](docs/lost-reply.png)
+
+## Run
+
+Use Node 22.13+ and npm. Node 22 may print an experimental warning for its built-in SQLite module.
+
+```sh
+npm run demo
+```
+
+Open [127.0.0.1:4312](http://127.0.0.1:4312). Four synthetic billing events go through the worker on first launch. State persists in `.local/queue.sqlite`. Set `RELAY_DB=:memory:` for a fresh run. All traffic stays on loopback.
+
+## Two-minute walkthrough
+
+- **0:00** Choose **Network outage**, then **Send event** and **Send duplicate**. Inspect the verified payload. The duplicate increments its own counter without creating a second delivery.
+- **0:30** Watch the retry delays of 1, 2 and 4 seconds. On the fourth failure, open **Dead letter**. Change the receiver to **Online**, click **Replay** and inspect the original run below the new one.
+- **1:00** Choose **Lost reply** and send a new event. The receiver writes before closing its socket. The inspector shows one write even after the relay exhausts retries.
+- **1:30** Restore **Online** and replay. The receiver reports **200 · Already applied**. Explain why the receiver must enforce idempotency across retries and operator replays.
+
+## Message path
+
+```mermaid
+flowchart LR
+  S[Signed producer] -->|POST /hooks| A[Express ingress]
+  A -->|unique event ID| Q[(SQLite queue)]
+  Q -->|lease| W[Worker]
+  W -->|HTTP + idempotency key| R[Loopback receiver]
+  R --> U[(Unique write ledger)]
+  W -->|outcome or lease expiry| Q
+  C[React console] -->|inspect and replay| Q
+```
+
+[Ingress](server/signature.ts) checks HMAC-SHA256 over `unixSeconds + "." + rawBody` within five minutes. Same ID and bytes return 200, different bytes under the same ID return 409. A fresh event returns 202 after insertion. To try HTTP directly, export a random `RELAY_SECRET` in a shell, start the service there in the background and run `npm run send` in that same environment. Without this setting the service creates an ephemeral key.
+
+[The worker](server/store.ts) claims a five-second lease in a short transaction. No lock is held over HTTP. Completion checks both replay generation and attempt number, so a late worker cannot overwrite a later outcome. Replays retain the original event ID and append history.
+
+**Limits.** Delivery is at least once. The receiver's unique ledger prevents repeated writes here. A real receiver must atomically couple that key with its own effect. One process, deterministic backoff without jitter, full-log polling, unbounded history and unauthenticated simulation controls suit a local exercise. A production deployment would need isolated credentials, access controls, retention and a scalable queue.
+
+## Verify
+
+After setup, `npm run check` runs type checks, a production build and tests covering signature skew, concurrent duplicates, lease recovery, retry scheduling and both socket failures. Run `npx playwright install chromium && npx playwright test` for the browser walkthrough and axe checks, or `npm run record` to refresh the screenshots and record the session.
