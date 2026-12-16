@@ -1,0 +1,64 @@
+import { test, expect, type Page } from '@playwright/test'
+import { AxeBuilder } from '@axe-core/playwright'
+const pause = async (page: Page, ms = 1600) => {
+  if (process.env.RECORD) await page.waitForTimeout(ms)
+}
+const capture = async (page: Page, name: string) => {
+  if (process.env.RECORD) await page.screenshot({ path: 'docs/' + name + '.png', fullPage: true })
+}
+const accessible = async (page: Page) => {
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+    .toBe(true)
+  const { violations } = await new AxeBuilder({ page }).analyze()
+  expect(violations.map((v) => [v.id, v.nodes.map((n) => n.target)])).toEqual([])
+}
+test('network outage, duplicate and lost reply all preserve one write', async ({ page }) => {
+  await page.goto('/')
+  const mode = page.getByRole('combobox', { name: 'Receiver' })
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const side = page.getByRole('complementary')
+  const writes = side.locator('.metrics strong').last()
+  await expect(page.locator('.entry.sent,.entry .sent')).toHaveCount(4, { timeout: 12000 })
+  await pause(page, 1200)
+  for (const [key, title] of [
+    ['offline', 'Network outage'],
+    ['lose_ack', 'Lost reply'],
+  ]) {
+    await mode.selectOption(key)
+    await expect(mode).toHaveValue(key)
+    await pause(page, 1200)
+    await button('Send event').click()
+    await expect(side.getByText('Retrying')).toBeVisible()
+    await button('Send duplicate').click()
+    await expect(side.locator('.metrics strong').nth(1)).toHaveText('1')
+    await expect(writes).toHaveText(key === 'offline' ? '0' : '1')
+    await pause(page)
+    if (key === 'offline') {
+      await button('Payload').click()
+      await expect(page.getByText('Verified · HMAC-SHA256')).toBeVisible()
+      await pause(page)
+      await button('Attempts').click()
+    }
+    await expect(side.getByText('Dead letter', { exact: true })).toBeVisible({ timeout: 15000 })
+    await expect(side.getByText('Connection lost')).toHaveCount(4)
+    await expect(side.getByText('Backoff · 4s')).toBeVisible()
+    await capture(page, key === 'offline' ? 'outage' : 'lost-reply')
+    if (key === 'offline') await accessible(page)
+    await pause(page, 1600)
+    await mode.selectOption('online')
+    await expect(mode).toHaveValue('online')
+    await pause(page, 750)
+    await button('Replay').click()
+    await expect(
+      side.getByText(key === 'offline' ? '201 · Committed' : '200 · Already applied'),
+    ).toBeVisible()
+    await expect(writes).toHaveText('1')
+    await expect(side.locator('.metrics strong').first()).toHaveText('5')
+    await pause(page, 2000)
+  }
+  await capture(page, 'replay')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await accessible(page)
+  await capture(page, 'mobile')
+})

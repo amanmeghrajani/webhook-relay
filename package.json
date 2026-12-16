@@ -12,7 +12,8 @@
     "start": "node --import tsx server/index.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "npm run build && npm test",
-    "record": "RECORD=1 playwright test"
+    "record": "RECORD=1 playwright test",
+    "send": "node --import tsx scripts/send.ts"
   },
   "dependencies": {
     "@fontsource-variable/space-grotesk": "^5.3.1",
