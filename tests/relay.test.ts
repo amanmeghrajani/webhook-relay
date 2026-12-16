@@ -1,0 +1,135 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { once } from 'node:events'
+import { Queue, backoff } from '../server/store.ts'
+import { sign, verify } from '../server/signature.ts'
+import { createRelay } from '../server/relay.ts'
+
+const key = randomBytes(32)
+const body = Buffer.from(
+  JSON.stringify({ id: 'evt_alpha', type: 'invoice.paid', data: { total: 52 } }),
+)
+test('HMAC covers timestamp and exact bytes with bounded skew', () => {
+  const now = 1800000000000,
+    headers = sign(key, body, now)
+  assert(verify(key, body, headers, now + 300000))
+  assert(!verify(key, body, headers, now + 301000))
+  assert(!verify(key, body, headers, now - 301000))
+  assert(!verify(key, Buffer.concat([body, Buffer.from(' ')]), headers, now))
+  assert(!verify(key, body, { ...headers, 'x-relay-time': '1800000001' }, now))
+  assert(!verify(key, body, { ...headers, 'x-relay-signature': 'v1=short' }, now))
+})
+
+test('dead-letter boundary, exact retry windows and one replay per generation', () => {
+  const q = new Queue(':memory:')
+  q.accept('evt_a', 'topic', '{}', 0)
+  let now = 0
+  for (const delay of [1000, 2000, 4000, 0]) {
+    const job = q.claim(now)!
+    assert(job)
+    assert.equal(q.replay(job.id, 1), false)
+    assert(q.complete(job, 'No reply', false, now))
+    assert.equal(q.list()[0].attempts[0].wait, delay)
+    now += delay
+    assert.equal(q.claim(now - 1), null)
+  }
+  assert.equal(backoff(20), 8000)
+  assert.equal(q.claim(999999), null)
+  assert.equal(q.list()[0].state, 'dead')
+  assert(q.replay('evt_a', 1, now))
+  assert(!q.replay('evt_a', 1, now))
+  const replay = q.claim(now)!
+  assert.equal(replay.run, 2)
+  assert.equal(replay.step, 1)
+  q.complete(replay, 'OK', true, now)
+  assert.equal(q.list()[0].attempts.length, 5)
+  q.close()
+})
+test('on-disk lease survives restart and fences a late worker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-'))
+  try {
+    const db = join(dir, 'queue.db')
+    const first = new Queue(db)
+    first.accept('evt_a', 'topic', '{}', 10)
+    const lease = first.claim(10)!
+    first.close()
+    const next = new Queue(db)
+    assert.equal(next.claim(5009), null)
+    assert.equal(next.claim(5010), null)
+    assert.equal(next.list()[0].attempts[0].outcome, 'Lease expired')
+    const fresh = next.claim(6010)!
+    assert(!next.complete(lease, 'Late reply', true, 6011))
+    assert(next.complete(fresh, 'OK', true, 6012))
+    next.close()
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+})
+
+async function fixture() {
+  const relay = await createRelay(':memory:', key)
+  const server = relay.app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  assert(addr && typeof addr === 'object')
+  const post = async (path: string, body: Buffer | object, headers = {}) => {
+    const res = await fetch('http://127.0.0.1:' + addr.port + path, {
+      method: 'POST',
+      body: Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...headers },
+    })
+    await res.text()
+    return res.status
+  }
+  return {
+    relay,
+    post,
+    close: async () => {
+      server.close()
+      await relay.close()
+    },
+  }
+}
+test('HTTP ingress rejects unsigned or malformed events and coalesces simultaneous duplicates', async (t) => {
+  const { relay, post, close } = await fixture()
+  t.after(close)
+  assert.equal(await post('/hooks', body), 401)
+  assert.equal(await post('/hooks', body, sign(key, body, Date.now() - 360000)), 401)
+  const invalid = Buffer.from('{')
+  assert.equal(await post('/hooks', invalid, sign(key, invalid)), 422)
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => post('/hooks', body, sign(key, body))),
+  )
+  assert.equal(responses.filter((x) => x === 202).length, 1)
+  assert.equal(responses.filter((x) => x === 200).length, 7)
+  const changed = Buffer.from(body.toString().replace('52', '99'))
+  assert.equal(await post('/hooks', changed, sign(key, changed)), 409)
+  assert.equal(relay.queue.list()[0].duplicates, 7)
+  assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 409)
+})
+for (const mode of ['offline', 'lose_ack']) {
+  test(mode + ' through a real HTTP socket, followed by a successful replay', async (t) => {
+    const { relay, post, close } = await fixture()
+    t.after(close)
+    await post('/api/mode', { mode })
+    await post('/hooks', body, sign(key, body))
+    const current = () => relay.queue.list()[0]
+    for (let i = 0; i < 4; i++) await relay.work(current().due)
+    assert.equal(current().state, 'dead')
+    assert.equal(current().effects, mode === 'offline' ? 0 : 1)
+    assert.equal(await post('/api/mode', { mode: 'online' }), 204)
+    assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 202)
+    await relay.work()
+    assert.equal(current().state, 'sent')
+    assert.equal(current().effects, 1)
+    assert.match(
+      current().attempts[0].outcome,
+      mode === 'offline' ? /Committed/ : /Already applied/,
+    )
+    assert.equal(current().attempts.length, 5)
+  })
+}
