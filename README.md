@@ -23,6 +23,8 @@ Open [127.0.0.1:4312](http://127.0.0.1:4312). Four synthetic billing events go t
 - **1:00** Choose **Lost reply** and send a new event. The receiver writes before closing its socket. The inspector shows one write even after the relay exhausts retries.
 - **1:30** Restore **Online** and replay. The receiver reports **200 · Already applied**. Explain why the receiver must enforce idempotency across retries and operator replays.
 
+In the recorded run each case received one duplicate and made five HTTP attempts including replay. The outage produced zero writes before replay, then one. The lost reply produced one write before replay and still one afterward.
+
 ## Message path
 
 ```mermaid
@@ -33,7 +35,8 @@ flowchart LR
   W -->|HTTP + idempotency key| R[Loopback receiver]
   R --> U[(Unique write ledger)]
   W -->|outcome or lease expiry| Q
-  C[React console] -->|inspect and replay| Q
+  C[React console] -->|inspect and replay| M[Local control API]
+  M --> Q
 ```
 
 [Ingress](server/signature.ts) checks HMAC-SHA256 over `unixSeconds + "." + rawBody` within five minutes. Same ID and bytes return 200, different bytes under the same ID return 409. A fresh event returns 202 after insertion. To try HTTP directly, export a random `RELAY_SECRET` in a shell, start the service there in the background and run `npm run send` in that same environment. Without this setting the service creates an ephemeral key.
