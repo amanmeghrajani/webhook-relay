@@ -25,6 +25,12 @@ Open [127.0.0.1:4312](http://127.0.0.1:4312). Four synthetic billing events go t
 
 In the recorded run each case received one duplicate and made five HTTP attempts including replay. The outage produced zero writes before replay, then one. The lost reply produced one write before replay and still one afterward.
 
+### Replay after a restart
+
+Leave a **Lost reply** event in **Dead letter**, stop the service and run `npm start` with the same SQLite file. The receiver starts online. Send a newer event, open **Dead letter** and replay the older failure. The inspector stays on the original ID and shows both runs, even when the queue filter clears.
+
+In [this overnight run](docs/overnight.png), the relay received the event at 17:34 on December 16. After a restart, the replay at 00:02 on December 17 returned **200 · Already applied**. All four prior attempts survived and the receiver still showed one write. The console uses the viewer's local calendar and includes the UTC offset on hover.
+
 ## Message path
 
 ```mermaid
@@ -47,4 +53,4 @@ flowchart LR
 
 ## Verify
 
-After setup, `npm run check` runs type checks, a production build and tests covering signature skew, concurrent duplicates, lease recovery, retry scheduling and both socket failures. Run `npx playwright install chromium && npx playwright test` for the browser walkthrough and axe checks, or `npm run record` to refresh the screenshots and record the session.
+After setup, `npm run check` runs type checks, a production build and tests covering signature skew, concurrent duplicates, lease recovery, retries, both socket failures and a restart with fresh signing keys. Run `npx playwright install chromium && npx playwright test` for the console walkthrough, axe checks, midnight rollover and replay selection. Use `npm run record` to refresh the same-day screenshots and record the session.

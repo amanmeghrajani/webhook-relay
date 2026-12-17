@@ -23,7 +23,34 @@ import '@fontsource-variable/space-grotesk'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import './style.css'
 
-const time = (t: number) => new Date(t).toLocaleTimeString('en-GB', { hour12: false })
+// Use the viewer's calendar. UTC string prefixes and rolling 24-hour windows both miss local midnight.
+const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString()
+const clock = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium', hourCycle: 'h23' })
+const calendar = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+})
+const detail = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+  timeZoneName: 'shortOffset',
+})
+
+function Timestamp({ value, dated }: { value: number; dated: boolean }) {
+  return (
+    <time dateTime={new Date(value).toISOString()} title={detail.format(value)}>
+      {clock.format(value)}
+      {dated && <span> {calendar.format(value)}</span>}
+    </time>
+  )
+}
+
 const running = (j: Job) => ['active', 'retry', 'pending'].includes(j.state)
 const options: Record<Mode, string> = {
   online: 'Online',
@@ -80,6 +107,7 @@ function Inspector({
   busy: boolean
 }) {
   const [tab, setTab] = useState('Attempts')
+  const dated = !sameDay(job.received, now)
   return (
     <aside className="panel inspector" aria-label="Event inspector">
       <div className="intro">
@@ -88,6 +116,11 @@ function Inspector({
           <Chip state={job.state} />
         </div>
         <code>{job.id}</code>
+        {dated && (
+          <p className="received">
+            Received <Timestamp value={job.received} dated />
+          </p>
+        )}
       </div>
       <div className="metrics">
         <span>
@@ -169,7 +202,7 @@ function Inspector({
                           : 'Attempt ' + a.step + ' / ' + maxAttempts}
                     </small>
                   </div>
-                  <time>{time(a.started)}</time>
+                  <Timestamp value={a.started} dated={dated || !sameDay(a.started, now)} />
                 </div>
               </li>
             ))}
@@ -231,7 +264,12 @@ function App() {
         select((await response.json()).id)
         setFilter('All')
       }
-      if (url.endsWith('/replay')) setFilter('All')
+      if (url.endsWith('/replay')) {
+        // A filter can show an older event without an explicit row click. Pin it before it
+        // leaves the dead-letter queue, or the inspector will jump to the newest delivery.
+        select(job.id)
+        setFilter('All')
+      }
       await refresh()
     } catch (e) {
       report((e as Error).message)
@@ -370,7 +408,7 @@ function App() {
                   </span>
                   <Chip state={j.state} />
                   <span>{j.attempts.length}</span>
-                  <time>{time(j.received)}</time>
+                  <Timestamp value={j.received} dated={!sameDay(j.received, now)} />
                   <ChevronRight />
                 </button>
               ))}

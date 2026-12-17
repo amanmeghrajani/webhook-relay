@@ -350,6 +350,19 @@ time,
 code {
   white-space: nowrap;
 }
+.received {
+  display: none;
+}
+.attempt time {
+  margin-left: auto;
+  text-align: right;
+}
+.row time span,
+.attempt time span {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+}
 .event-name {
   display: grid;
   align-items: center;
@@ -454,9 +467,6 @@ h3 {
 .attempt small {
   margin: 3px 0 0;
   font-size: 12px;
-}
-.attempt time {
-  margin-left: auto;
 }
 .node {
   border-radius: 7px;
@@ -605,6 +615,12 @@ footer {
   .columns span:last-child {
     display: none;
   }
+  .received {
+    display: block;
+    color: var(--text);
+    margin-top: 8px;
+    font-size: 12px;
+  }
   .entry {
     height: 66px;
   }
@@ -628,6 +644,12 @@ footer {
   }
 }
 @media (max-width: 370px) {
+  ol {
+    padding-inline: 14px;
+  }
+  .attempt {
+    gap: 8px;
+  }
   .point:not(.end) .icon,
   .chip svg {
     display: none;

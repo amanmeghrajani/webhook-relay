@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { Queue, backoff } from '../server/store.ts'
 import { sign, verify } from '../server/signature.ts'
+import type { Job } from '../src/model.ts'
 import { createRelay } from '../server/relay.ts'
 
 const key = randomBytes(32)
@@ -70,8 +71,8 @@ test('on-disk lease survives restart and fences a late worker', () => {
   }
 })
 
-async function fixture() {
-  const relay = await createRelay(':memory:', key)
+async function fixture(path = ':memory:', secret = key) {
+  const relay = await createRelay(path, secret)
   const server = relay.app.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const addr = server.address()
@@ -94,6 +95,54 @@ async function fixture() {
     },
   }
 }
+
+test('a lost reply survives restart and the next replay preserves the original write', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-restart-'))
+  const path = join(dir, 'queue.db')
+  try {
+    const first = await fixture(path)
+    let original: Job
+    try {
+      assert.equal(await first.post('/api/mode', { mode: 'lose_ack' }), 204)
+      assert.equal(await first.post('/hooks', body, sign(key, body)), 202)
+      assert.equal(await first.post('/hooks', body, sign(key, body)), 200)
+      const { relay } = first
+      for (let i = 0; i < 4; i++) await relay.work(relay.queue.list()[0].due)
+      original = relay.queue.list()[0]
+      assert.equal(original.state, 'dead')
+      assert.equal(original.effects, 1)
+      assert.equal(original.duplicates, 1)
+      assert.equal(original.attempts.length, 4)
+    } finally {
+      await first.close()
+    }
+
+    // Both HTTP endpoints restart with fresh signing keys, but the queue and ledger persist.
+    const second = await fixture(path, randomBytes(32))
+    try {
+      const { relay, post } = second
+      assert.deepEqual(relay.queue.list(), [original])
+      assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 202)
+      assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 409)
+      const nextDay = original.received + 86_400_000
+      assert(await relay.work(nextDay))
+      const [job] = relay.queue.list()
+      assert.equal(job.state, 'sent')
+      assert.equal(job.effects, 1)
+      assert.equal(job.duplicates, 1)
+      assert.equal(job.received, original.received)
+      assert.deepEqual(job.attempts.slice(1), original.attempts)
+      assert.equal(job.attempts[0].run, 2)
+      assert.equal(job.attempts[0].started, nextDay)
+      assert.equal(job.attempts[0].outcome, '200 · Already applied')
+    } finally {
+      await second.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+})
+
 test('HTTP ingress rejects unsigned or malformed events and coalesces simultaneous duplicates', async (t) => {
   const { relay, post, close } = await fixture()
   t.after(close)
