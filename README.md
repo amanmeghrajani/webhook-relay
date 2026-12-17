@@ -31,6 +31,12 @@ Leave a **Lost reply** event in **Dead letter**, stop the service and run `npm s
 
 In [this overnight run](docs/overnight.png), the relay received the event at 17:34 on December 16. After a restart, the replay at 00:02 on December 17 returned **200 · Already applied**. All four prior attempts survived and the receiver still showed one write. The console uses the viewer's local calendar and includes the UTC offset on hover.
 
+### When the receiver asks for time
+
+Select **Rate limit** and send an event. The receiver returns 429 and asks for six seconds. Switch to **Online** and send another event during the [countdown](docs/cooldown.png). The new event has zero attempts until the wait ends. Each event then produces one write.
+
+The worker takes the longer of exponential backoff and a valid `Retry-After` on 429 or 503. It saves the receiver deadline in SQLite alongside the attempt. It also checks the deadline before leasing new jobs and replays, including after restart. This demo has one destination. A multi-tenant relay would scope each deadline to the receiver's quota. The [parser](server/retry.ts) accepts seconds and canonical HTTP dates, ignores malformed values and caps the requested wait at 24 hours.
+
 ## Message path
 
 ```mermaid

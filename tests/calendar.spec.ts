@@ -11,6 +11,7 @@ test('a live delivery gains local dates across midnight even on the same UTC day
   const retried = received + 1000
   const state: Snapshot = {
     mode: 'online',
+    resumeAt: 0,
     now: received,
     jobs: [
       {

@@ -17,6 +17,7 @@ import {
   History,
   Code2,
   WifiOff,
+  Timer,
 } from 'lucide-react'
 import { type Snapshot, type Mode, type Job, type State, states, maxAttempts } from './model'
 import '@fontsource-variable/space-grotesk'
@@ -56,6 +57,7 @@ const options: Record<Mode, string> = {
   online: 'Online',
   offline: 'Network outage',
   lose_ack: 'Lost reply',
+  rate_limit: 'Rate limit',
 }
 function Chip({ state }: { state: State }) {
   const Icon = state === 'sent' ? Check : state === 'dead' ? OctagonX : Loader
@@ -98,16 +100,20 @@ function Cable({ broken = false }) {
 function Inspector({
   job,
   now,
+  resumeAt,
   act,
   busy,
 }: {
   job: Job
   now: number
+  resumeAt: number
   act: (url: string, data?: object) => void
   busy: boolean
 }) {
   const [tab, setTab] = useState('Attempts')
   const dated = !sameDay(job.received, now)
+  const waiting = (job.state === 'pending' || job.state === 'retry') && resumeAt > now
+  const due = Math.max(job.due, resumeAt)
   return (
     <aside className="panel inspector" aria-label="Event inspector">
       <div className="intro">
@@ -172,11 +178,13 @@ function Inspector({
           <div className="outcome" role="status">
             {job.state === 'dead'
               ? 'Retry limit reached. Restore the receiver and replay.'
-              : job.state === 'retry'
-                ? 'Next attempt in ' + Math.max(0, Math.ceil((job.due - now) / 1000)) + 's'
-                : job.state === 'sent'
-                  ? 'Acknowledged by the receiver.'
-                  : 'Waiting for the receiver…'}
+              : waiting
+                ? 'Held until the receiver allows more deliveries.'
+                : job.state === 'retry'
+                  ? 'Next attempt in ' + Math.max(0, Math.ceil((due - now) / 1000)) + 's'
+                  : job.state === 'sent'
+                    ? 'Acknowledged by the receiver.'
+                    : 'Waiting for the receiver…'}
           </div>
           <ol>
             {job.attempts.map((a, i) => (
@@ -196,7 +204,11 @@ function Inspector({
                     {a.outcome}
                     <small>
                       {a.wait
-                        ? 'Backoff · ' + a.wait / 1000 + 's'
+                        ? (a.outcome.startsWith('429') || a.outcome === 'HTTP 503'
+                            ? 'Retry delay · '
+                            : 'Backoff · ') +
+                          a.wait / 1000 +
+                          's'
                         : a.step === maxAttempts && a.finished && !a.outcome.startsWith('20')
                           ? 'Moved to dead letter'
                           : 'Attempt ' + a.step + ' / ' + maxAttempts}
@@ -214,7 +226,7 @@ function Inspector({
 }
 
 function App() {
-  const [snapshot, update] = useState<Snapshot>({ now: 0, jobs: [], mode: 'online' })
+  const [snapshot, update] = useState<Snapshot>({ now: 0, jobs: [], mode: 'online', resumeAt: 0 })
   const [selected, select] = useState(''),
     [filter, setFilter] = useState('All'),
     [type, setType] = useState('invoice.paid')
@@ -277,7 +289,9 @@ function App() {
       setBusy(false)
     }
   }
-  const { jobs, mode, now } = snapshot
+  const { jobs, mode, now, resumeAt } = snapshot
+  const cooling = resumeAt > now
+  const throttled = mode === 'rate_limit' || cooling
   const groups: Record<string, Job[]> = {
     All: jobs,
     'In flight': jobs.filter(running),
@@ -347,11 +361,11 @@ function App() {
               {groups['In flight'].length} in flight
             </div>
           </div>
-          <Cable broken={mode !== 'online'} />
-          <div className={'point end ' + (mode !== 'online' ? 'broken' : '')}>
-            <span className="icon">
-              <Server />
-            </span>
+          <Cable broken={mode !== 'online' || cooling} />
+          <div
+            className={'point end ' + (throttled ? 'limited' : mode !== 'online' ? 'broken' : '')}
+          >
+            <span className="icon">{throttled ? <Timer /> : <Server />}</span>
             <label>
               <small>Receiver</small>
               <select
@@ -368,13 +382,32 @@ function App() {
             </label>
           </div>
         </div>
-        {mode !== 'online' && (
-          <p className="notice">
-            <WifiOff />
-            {mode === 'offline'
-              ? 'The receiver drops connections before writing.'
-              : 'The receiver commits once, then drops each reply.'}
-          </p>
+        {throttled ? (
+          <div className="cooldown notice">
+            <Timer />
+            {cooling ? (
+              <>
+                <strong role="timer">{Math.ceil((resumeAt - now) / 1000)}s</strong>
+                <span role="status">
+                  Receiver cooldown. New events stay queued until Retry-After expires.
+                </span>
+              </>
+            ) : (
+              <span>
+                Each request gets HTTP 429 and a six-second Retry-After. Switch to Online to
+                recover.
+              </span>
+            )}
+          </div>
+        ) : (
+          mode !== 'online' && (
+            <p className="notice">
+              <WifiOff />
+              {mode === 'offline'
+                ? 'The receiver drops connections before writing.'
+                : 'The receiver commits once, then drops each reply.'}
+            </p>
+          )
         )}
         {error && <p role="alert">{error}</p>}
         <div className="layout">
@@ -421,7 +454,14 @@ function App() {
             </div>
           </section>
           {job ? (
-            <Inspector key={job.id} job={job} now={now} act={act} busy={blocked} />
+            <Inspector
+              key={job.id}
+              job={job}
+              now={now}
+              resumeAt={resumeAt}
+              act={act}
+              busy={blocked}
+            />
           ) : (
             <div className="panel blank">Select another filter to inspect a delivery.</div>
           )}

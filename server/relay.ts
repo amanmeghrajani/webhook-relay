@@ -32,6 +32,7 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
       return res.sendStatus(401)
     const data = decode(req.body)
     if (!data || data.id !== req.get('idempotency-key')) return res.sendStatus(400)
+    if (mode === 'rate_limit') return res.set('Retry-After', '6').sendStatus(429)
     const applied = queue.apply(data.id)
     if (mode === 'lose_ack') return req.socket.destroy()
     res.status(applied ? 201 : 200).json({ applied })
@@ -48,6 +49,7 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
     const body = Buffer.from(lease.body)
     let outcome: string,
       ok = false
+    let retryAfter: string | null = null
     try {
       const result = await fetch(target, {
         method: 'POST',
@@ -61,17 +63,22 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
       })
       await result.arrayBuffer()
       ok = result.ok
+      if (result.status === 429 || result.status === 503) {
+        retryAfter = result.headers.get('retry-after')
+      }
       outcome =
         result.status === 200
           ? '200 · Already applied'
           : result.status === 201
             ? '201 · Committed'
-            : 'HTTP ' + result.status
+            : result.status === 429
+              ? '429 · Rate limited'
+              : 'HTTP ' + result.status
     } catch (error) {
       outcome =
         error instanceof Error && error.name === 'TimeoutError' ? 'Timeout' : 'Connection lost'
     }
-    queue.complete(lease, outcome, ok, now)
+    queue.complete(lease, outcome, ok, now, retryAfter)
     return true
   }
   const app = express()
@@ -88,7 +95,9 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
     res.status(result.code).json(result)
   })
   app.get('/api/state', (_req, res) =>
-    res.set('cache-control', 'no-store').json({ mode, now: Date.now(), jobs: queue.list() }),
+    res
+      .set('cache-control', 'no-store')
+      .json({ mode, now: Date.now(), resumeAt: queue.resumeAt(), jobs: queue.list() }),
   )
   app.use('/api', express.json({ limit: '4kb' }))
   app.use('/api', (req, res, next) => {

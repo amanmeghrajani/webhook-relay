@@ -1,4 +1,4 @@
-export const modes = ['online', 'offline', 'lose_ack'] as const
+export const modes = ['online', 'offline', 'lose_ack', 'rate_limit'] as const
 export type Mode = (typeof modes)[number]
 export const maxAttempts = 4
 export const states = {
@@ -30,4 +30,4 @@ export type Job = {
   attempts: Attempt[]
   effects: number
 }
-export type Snapshot = { jobs: Job[]; mode: Mode; now: number }
+export type Snapshot = { jobs: Job[]; mode: Mode; now: number; resumeAt: number }

@@ -160,6 +160,53 @@ test('HTTP ingress rejects unsigned or malformed events and coalesces simultaneo
   assert.equal(relay.queue.list()[0].duplicates, 7)
   assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 409)
 })
+
+test('a 429 delays both new jobs and retries after restarting the receiver', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-delay-'))
+  const db = join(dir, 'queue.db')
+  try {
+    let until: number
+    const first = await fixture(db)
+    try {
+      assert.equal(await first.post('/api/mode', { mode: 'rate_limit' }), 204)
+      assert.equal(await first.post('/hooks', body, sign(key, body)), 202)
+      const now = first.relay.queue.list()[0].received
+      until = now + 6000
+      assert(await first.relay.work(now))
+      const [job] = first.relay.queue.list()
+      assert.equal(job.attempts[0].outcome, '429 · Rate limited')
+      assert.equal(job.effects, 0)
+      assert.equal(job.due, until)
+      assert.equal(job.attempts[0].wait, 6000)
+      assert.equal(await first.post('/hooks', body, sign(key, body)), 200)
+      first.relay.sample('account.created')
+    } finally {
+      await first.close()
+    }
+    const next = await fixture(db)
+    try {
+      const { queue, work } = next.relay
+      assert.equal(queue.resumeAt(), until)
+      assert.equal(await work(until - 1), false)
+      const [queued, waiting] = queue.list()
+      assert.equal(queued.attempts.length, 0)
+      assert.equal(waiting.duplicates, 1)
+      assert.equal(waiting.attempts.length, 1)
+      assert(await work(until))
+      assert(await work(until))
+      assert.equal(await work(until), false)
+      for (const job of queue.list()) {
+        assert.equal(job.state, 'sent')
+        assert.equal(job.attempts[0].started, until)
+        assert.equal(job.effects, 1)
+      }
+    } finally {
+      await next.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 for (const mode of ['offline', 'lose_ack']) {
   test(mode + ' through a real HTTP socket, followed by a successful replay', async (t) => {
     const { relay, post, close } = await fixture()
