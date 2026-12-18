@@ -58,6 +58,7 @@ const options: Record<Mode, string> = {
   offline: 'Network outage',
   lose_ack: 'Lost reply',
   rate_limit: 'Rate limit',
+  reject_invoices: 'Reject invoices',
 }
 function Chip({ state }: { state: State }) {
   const Icon = state === 'sent' ? Check : state === 'dead' ? OctagonX : Loader
@@ -97,6 +98,30 @@ function Cable({ broken = false }) {
     </svg>
   )
 }
+function deliveryMessage(job: Job, now: number, resumeAt: number) {
+  if (job.state === 'dead') {
+    return job.attempts[0]?.resolution === 'rejected'
+      ? 'The receiver rejected this invoice. Restore invoice support before replaying.'
+      : 'Retry limit reached. Restore the receiver and replay.'
+  }
+  if (job.state === 'sent') return 'Acknowledged by the receiver.'
+  if (job.state !== 'active' && resumeAt > now)
+    return 'Held until the receiver allows more deliveries.'
+  if (job.state === 'retry')
+    return 'Next attempt in ' + Math.max(0, Math.ceil((job.due - now) / 1000)) + 's'
+  return 'Waiting for the receiver…'
+}
+
+function attemptLabel(a: Job['attempts'][number]) {
+  if (a.resolution === 'rejected') return 'Dead letter · no automatic retry'
+  if (a.resolution === 'exhausted') return 'Moved to dead letter'
+  if (a.wait) {
+    const limited = a.outcome.startsWith('429') || a.outcome === 'HTTP 503'
+    return (limited ? 'Retry delay · ' : 'Backoff · ') + a.wait / 1000 + 's'
+  }
+  return 'Attempt ' + a.step + ' / ' + maxAttempts
+}
+
 function Inspector({
   job,
   now,
@@ -112,8 +137,6 @@ function Inspector({
 }) {
   const [tab, setTab] = useState('Attempts')
   const dated = !sameDay(job.received, now)
-  const waiting = (job.state === 'pending' || job.state === 'retry') && resumeAt > now
-  const due = Math.max(job.due, resumeAt)
   return (
     <aside className="panel inspector" aria-label="Event inspector">
       <div className="intro">
@@ -176,15 +199,7 @@ function Inspector({
       ) : (
         <>
           <div className="outcome" role="status">
-            {job.state === 'dead'
-              ? 'Retry limit reached. Restore the receiver and replay.'
-              : waiting
-                ? 'Held until the receiver allows more deliveries.'
-                : job.state === 'retry'
-                  ? 'Next attempt in ' + Math.max(0, Math.ceil((due - now) / 1000)) + 's'
-                  : job.state === 'sent'
-                    ? 'Acknowledged by the receiver.'
-                    : 'Waiting for the receiver…'}
+            {deliveryMessage(job, now, resumeAt)}
           </div>
           <ol>
             {job.attempts.map((a, i) => (
@@ -195,24 +210,14 @@ function Inspector({
                 <div className="attempt">
                   <span
                     className={
-                      'node ' + (a.outcome.startsWith('20') ? 'ok' : a.finished ? 'bad' : '')
+                      'node ' + (a.resolution === 'accepted' ? 'ok' : a.resolution ? 'bad' : '')
                     }
                   >
                     {a.step}
                   </span>
                   <div>
                     {a.outcome}
-                    <small>
-                      {a.wait
-                        ? (a.outcome.startsWith('429') || a.outcome === 'HTTP 503'
-                            ? 'Retry delay · '
-                            : 'Backoff · ') +
-                          a.wait / 1000 +
-                          's'
-                        : a.step === maxAttempts && a.finished && !a.outcome.startsWith('20')
-                          ? 'Moved to dead letter'
-                          : 'Attempt ' + a.step + ' / ' + maxAttempts}
-                    </small>
+                    <small>{attemptLabel(a)}</small>
                   </div>
                   <Timestamp value={a.started} dated={dated || !sameDay(a.started, now)} />
                 </div>
@@ -402,10 +407,12 @@ function App() {
         ) : (
           mode !== 'online' && (
             <p className="notice">
-              <WifiOff />
-              {mode === 'offline'
-                ? 'The receiver drops connections before writing.'
-                : 'The receiver commits once, then drops each reply.'}
+              {mode === 'reject_invoices' ? <OctagonX /> : <WifiOff />}
+              {mode === 'reject_invoices'
+                ? 'Invoices receive HTTP 422. Account events still go through.'
+                : mode === 'offline'
+                  ? 'The receiver drops connections before writing.'
+                  : 'The receiver commits once, then drops each reply.'}
             </p>
           )
         )}

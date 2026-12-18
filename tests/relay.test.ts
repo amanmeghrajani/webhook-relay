@@ -33,7 +33,7 @@ test('dead-letter boundary, exact retry windows and one replay per generation', 
     const job = q.claim(now)!
     assert(job)
     assert.equal(q.replay(job.id, 1), false)
-    assert(q.complete(job, 'No reply', false, now))
+    assert(q.complete(job, { kind: 'retry', outcome: 'No reply' }, now))
     assert.equal(q.list()[0].attempts[0].wait, delay)
     now += delay
     assert.equal(q.claim(now - 1), null)
@@ -46,7 +46,7 @@ test('dead-letter boundary, exact retry windows and one replay per generation', 
   const replay = q.claim(now)!
   assert.equal(replay.run, 2)
   assert.equal(replay.step, 1)
-  q.complete(replay, 'OK', true, now)
+  q.complete(replay, { kind: 'accepted', outcome: 'OK' }, now)
   assert.equal(q.list()[0].attempts.length, 5)
   q.close()
 })
@@ -63,8 +63,8 @@ test('on-disk lease survives restart and fences a late worker', () => {
     assert.equal(next.claim(5010), null)
     assert.equal(next.list()[0].attempts[0].outcome, 'Lease expired')
     const fresh = next.claim(6010)!
-    assert(!next.complete(lease, 'Late reply', true, 6011))
-    assert(next.complete(fresh, 'OK', true, 6012))
+    assert(!next.complete(lease, { kind: 'accepted', outcome: 'Late reply' }, 6011))
+    assert(next.complete(fresh, { kind: 'accepted', outcome: 'OK' }, 6012))
     next.close()
   } finally {
     rmSync(dir, { recursive: true })
@@ -95,6 +95,74 @@ async function fixture(path = ':memory:', secret = key) {
     },
   }
 }
+
+test('a 422 invoice rejection stops immediately, other topics continue and replay stays idempotent', async (t) => {
+  const { relay, post, close } = await fixture()
+  t.after(close)
+  assert.equal(await post('/api/mode', { mode: 'reject_invoices' }), 204)
+  assert.equal(await post('/hooks', body, sign(key, body)), 202)
+  const now = relay.queue.list()[0].due
+  assert(await relay.work(now))
+  assert.equal(await post('/hooks', body, sign(key, body)), 200)
+  const [rejected] = relay.queue.list()
+  assert.deepEqual([rejected.state, rejected.effects, rejected.duplicates], ['dead', 0, 1])
+  assert.equal(rejected.attempts.length, 1)
+  assert.equal(rejected.attempts[0].wait, 0)
+  assert.equal(rejected.attempts[0].resolution, 'rejected')
+  assert.equal(await relay.work(now + 60_000), false)
+  assert.equal(relay.queue.resumeAt(), 0)
+  relay.sample('account.created')
+  assert(await relay.work())
+  assert.equal(relay.queue.list()[0].state, 'sent')
+  await post('/api/mode', { mode: 'online' })
+  assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 202)
+  assert.equal(await post('/api/jobs/evt_alpha/replay', { run: 1 }), 409)
+  assert(await relay.work())
+  const invoice = relay.queue.list()[1]
+  assert.deepEqual([invoice.state, invoice.effects, invoice.run], ['sent', 1, 2])
+  assert.deepEqual(
+    invoice.attempts.map((a) => a.resolution),
+    ['accepted', 'rejected'],
+  )
+  assert.deepEqual(invoice.attempts[1], rejected.attempts[0])
+})
+
+test('opening a legacy queue twice preserves expired, in-flight and delivered history', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'relay-upgrade-'))
+  try {
+    const file = join(folder, 'worker.db')
+    const original = new Queue(file)
+    original.accept('evt_expired', 'invoice.paid', '{}', 0)
+    for (const now of [0, 1000, 3000, 7000]) {
+      const job = original.claim(now)!
+      original.complete(job, { kind: 'retry', outcome: 'Connection lost' }, now)
+    }
+    original.accept('evt_done', 'invoice.paid', '{}', 8000)
+    const sent = original.claim(8000)!
+    original.apply(sent.id)
+    original.complete(sent, { kind: 'accepted', outcome: '201 · Committed' }, 8010)
+    original.accept('evt_active', 'account.created', '{}', 8020)
+    const pending = original.claim(8020)!
+    const expected = original.list()
+    assert.deepEqual(
+      expected[2].attempts.map((a) => a.resolution),
+      ['exhausted', 'retry', 'retry', 'retry'],
+    )
+    // Reproduce the preceding release's columns without importing an existing queue.
+    original.db.exec('ALTER TABLE attempts DROP COLUMN resolution')
+    original.close()
+    const first = new Queue(file)
+    assert.deepEqual(first.list(), expected)
+    first.close()
+    const second = new Queue(file)
+    assert.deepEqual(second.list(), expected)
+    assert(second.complete(pending, { kind: 'accepted', outcome: '201 · Committed' }, 8021))
+    assert.equal(second.list()[0].attempts[0].resolution, 'accepted')
+    second.close()
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
 
 test('a lost reply survives restart and the next replay preserves the original write', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-restart-'))

@@ -2,7 +2,7 @@ import express from 'express'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { z } from 'zod'
-import { Queue } from './store.ts'
+import { Queue, type Reply } from './store.ts'
 import { sign, verify, type Key } from './signature.ts'
 import { modes, type Mode } from '../src/model.ts'
 
@@ -21,6 +21,21 @@ function decode(body: Buffer) {
     return null
   }
 }
+function classify(response: Response): Reply {
+  const code = response.status
+  if (code === 200) return { kind: 'accepted', outcome: '200 · Already applied' }
+  if (code === 201) return { kind: 'accepted', outcome: '201 · Committed' }
+  if (response.ok) return { kind: 'accepted', outcome: 'HTTP ' + code }
+  // Our receiver uses 422 exclusively for a deterministic contract mismatch.
+  // Retrying the same bytes cannot help until the receiver changes.
+  if (code === 422) return { kind: 'rejected', outcome: '422 · Invoice rejected' }
+  return {
+    kind: 'retry',
+    outcome: code === 429 ? '429 · Rate limited' : 'HTTP ' + code,
+    retryAfter: code === 429 || code === 503 ? response.headers.get('retry-after') : null,
+  }
+}
+
 export async function createRelay(path: string, secret: Key = randomBytes(32)) {
   const queue = new Queue(path)
   const outgoing = randomBytes(32)
@@ -33,6 +48,7 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
     const data = decode(req.body)
     if (!data || data.id !== req.get('idempotency-key')) return res.sendStatus(400)
     if (mode === 'rate_limit') return res.set('Retry-After', '6').sendStatus(429)
+    if (mode === 'reject_invoices' && data.type.startsWith('invoice.')) return res.sendStatus(422)
     const applied = queue.apply(data.id)
     if (mode === 'lose_ack') return req.socket.destroy()
     res.status(applied ? 201 : 200).json({ applied })
@@ -47,9 +63,7 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
     const lease = queue.claim(now)
     if (!lease) return false
     const body = Buffer.from(lease.body)
-    let outcome: string,
-      ok = false
-    let retryAfter: string | null = null
+    let reply: Reply
     try {
       const result = await fetch(target, {
         method: 'POST',
@@ -62,23 +76,15 @@ export async function createRelay(path: string, secret: Key = randomBytes(32)) {
         signal: AbortSignal.timeout(2000),
       })
       await result.arrayBuffer()
-      ok = result.ok
-      if (result.status === 429 || result.status === 503) {
-        retryAfter = result.headers.get('retry-after')
-      }
-      outcome =
-        result.status === 200
-          ? '200 · Already applied'
-          : result.status === 201
-            ? '201 · Committed'
-            : result.status === 429
-              ? '429 · Rate limited'
-              : 'HTTP ' + result.status
+      reply = classify(result)
     } catch (error) {
-      outcome =
-        error instanceof Error && error.name === 'TimeoutError' ? 'Timeout' : 'Connection lost'
+      reply = {
+        kind: 'retry',
+        outcome:
+          error instanceof Error && error.name === 'TimeoutError' ? 'Timeout' : 'Connection lost',
+      }
     }
-    queue.complete(lease, outcome, ok, now, retryAfter)
+    queue.complete(lease, reply, now)
     return true
   }
   const app = express()

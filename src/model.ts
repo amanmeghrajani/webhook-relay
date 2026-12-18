@@ -1,4 +1,4 @@
-export const modes = ['online', 'offline', 'lose_ack', 'rate_limit'] as const
+export const modes = ['online', 'offline', 'lose_ack', 'rate_limit', 'reject_invoices'] as const
 export type Mode = (typeof modes)[number]
 export const maxAttempts = 4
 export const states = {
@@ -14,6 +14,7 @@ export type Attempt = {
   step: number
   started: number
   outcome: string
+  resolution: 'accepted' | 'retry' | 'exhausted' | 'rejected' | null
   wait: number
   finished: number | null
 }

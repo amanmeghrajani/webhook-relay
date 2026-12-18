@@ -37,6 +37,12 @@ Select **Rate limit** and send an event. The receiver returns 429 and asks for s
 
 The worker takes the longer of exponential backoff and a valid `Retry-After` on 429 or 503. It saves the receiver deadline in SQLite alongside the attempt. It also checks the deadline before leasing new jobs and replays, including after restart. This demo has one destination. A multi-tenant relay would scope each deadline to the receiver's quota. The [parser](server/retry.ts) accepts seconds and canonical HTTP dates, ignores malformed values and caps the requested wait at 24 hours.
 
+### When retries cannot help
+
+Select **Reject invoices**, send `invoice.paid` and choose **Send duplicate**. The [HTTP 422 rejection](docs/rejected.png) goes to dead letter after one attempt and zero receiver writes. Send `account.created` while invoices are blocked. It succeeds. Select the invoice, switch to **Online** and replay. The original rejection remains in the history beside the successful replay.
+
+For this receiver, 422 means the invoice contract is unsupported. A replay sends identical bytes with the same key, so the receiver must change before the invoice can succeed. Other failures keep their bounded retries. SQLite records how each attempt ended, including immediate rejection and retry exhaustion.
+
 ## Message path
 
 ```mermaid
@@ -53,7 +59,7 @@ flowchart LR
 
 [Ingress](server/signature.ts) checks HMAC-SHA256 over `unixSeconds + "." + rawBody` within five minutes. Same ID and bytes return 200, different bytes under the same ID return 409. A fresh event returns 202 after insertion. To try HTTP directly, export a random `RELAY_SECRET` in a shell, start the service there in the background and run `npm run send` in that same environment. Without this setting the service creates an ephemeral key.
 
-[The worker](server/store.ts) claims a five-second lease in a short transaction. No lock is held over HTTP. Completion checks both replay generation and attempt number, so a late worker cannot overwrite a later outcome. Replays retain the original event ID and append history.
+[The worker](server/store.ts) claims a five-second lease in a short transaction. No lock is held over HTTP. Completion checks the replay generation, attempt number and deadline under a write lock. A reply at or after expiry cannot mark the delivery complete or impose a cooldown, even before the next worker checks the queue. Replays retain the original event ID and append history.
 
 **Limits.** Delivery is at least once. The receiver's unique ledger prevents repeated writes here. A real receiver must atomically couple that key with its own effect. One process, deterministic backoff without jitter, full-log polling, unbounded history and unauthenticated simulation controls suit a local exercise. A production deployment would need isolated credentials, access controls, retention and a scalable queue.
 

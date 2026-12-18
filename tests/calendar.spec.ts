@@ -32,6 +32,7 @@ test('a live delivery gains local dates across midnight even on the same UTC day
             started: received,
             finished: received,
             outcome: 'Connection lost',
+            resolution: 'retry',
             wait: 1000,
           },
         ],
@@ -55,6 +56,7 @@ test('a live delivery gains local dates across midnight even on the same UTC day
     started: retried,
     finished: retried,
     outcome: '200 · Already applied',
+    resolution: 'accepted',
     wait: 0,
   })
   await expect(receipt).toContainText('31 Dec 2026')
